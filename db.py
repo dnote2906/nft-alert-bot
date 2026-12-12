@@ -47,6 +47,18 @@ class SniperStorage:
         self._sqlite_conn: Optional[sqlite3.Connection] = None
         self._lock = asyncio.Lock()
         self.backend = "sqlite"
+        self._cache: dict[str, Any] = {}
+        self._pending_bg: dict[str, Any] = {}
+        self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._last_bg_flush: dict[str, float] = {}
+
+    @staticmethod
+    def _clone_val(val: Any) -> Any:
+        if isinstance(val, dict):
+            return {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [dict(x) if isinstance(x, dict) else list(x) if isinstance(x, list) else x for x in val]
+        return val
 
     async def init(self) -> None:
         if self.database_url.startswith(("postgres://", "postgresql://")) and asyncpg is not None:
@@ -94,7 +106,19 @@ class SniperStorage:
         self._sqlite_conn.commit()
         self.backend = "sqlite"
 
+    async def flush_pending(self) -> None:
+        tasks = [t for t in self._bg_tasks.values() if not t.done()]
+        for key, val in list(self._pending_bg.items()):
+            self._pending_bg.pop(key, None)
+            try:
+                await self._write_db(key, val)
+            except Exception:
+                pass
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def close(self) -> None:
+        await self.flush_pending()
         if self._pg_pool is not None:
             await self._pg_pool.close()
             self._pg_pool = None
@@ -103,12 +127,16 @@ class SniperStorage:
             self._sqlite_conn = None
 
     async def get_json(self, key: str, fallback: Any = None) -> Any:
+        if key in self._cache:
+            return self._clone_val(self._cache[key])
         try:
             if self._pg_pool is not None:
                 async with self._pg_pool.acquire() as conn:
                     row = await conn.fetchrow("SELECT v FROM nft_sniper_kv WHERE k = $1", key)
                 if row and row["v"] is not None:
-                    return json.loads(row["v"])
+                    val = json.loads(row["v"])
+                    self._cache[key] = val
+                    return self._clone_val(val)
                 return fallback
 
             if self._sqlite_conn is not None:
@@ -116,12 +144,14 @@ class SniperStorage:
                     cur = self._sqlite_conn.execute("SELECT v FROM nft_sniper_kv WHERE k = ?", (key,))
                     row = cur.fetchone()
                 if row and row[0] is not None:
-                    return json.loads(row[0])
+                    val = json.loads(row[0])
+                    self._cache[key] = val
+                    return self._clone_val(val)
         except Exception:
             return fallback
         return fallback
 
-    async def put_json(self, key: str, value: Any) -> None:
+    async def _write_db(self, key: str, value: Any) -> None:
         raw = json.dumps(value, ensure_ascii=False)
         now = time.time()
         if self._pg_pool is not None:
@@ -150,6 +180,46 @@ class SniperStorage:
                     (key, raw, now),
                 )
                 self._sqlite_conn.commit()
+
+    async def put_json(self, key: str, value: Any) -> None:
+        snap = self._clone_val(value)
+        self._cache[key] = snap
+        self._pending_bg.pop(key, None)
+        await self._write_db(key, snap)
+
+    def put_json_bg(self, key: str, value: Any, min_interval_sec: float = 0.0) -> None:
+        snap = self._clone_val(value)
+        self._cache[key] = snap
+        self._pending_bg[key] = snap
+        existing = self._bg_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+
+        async def _flusher() -> None:
+            try:
+                while key in self._pending_bg:
+                    if min_interval_sec > 0.0:
+                        elapsed = time.monotonic() - self._last_bg_flush.get(key, 0.0)
+                        if elapsed < min_interval_sec:
+                            await asyncio.sleep(min_interval_sec - elapsed)
+                    val = self._pending_bg.pop(key, None)
+                    if val is None:
+                        continue
+                    try:
+                        await self._write_db(key, val)
+                    except Exception:
+                        pass
+                    self._last_bg_flush[key] = time.monotonic()
+            finally:
+                if self._bg_tasks.get(key) is asyncio.current_task():
+                    self._bg_tasks.pop(key, None)
+
+        try:
+            task = asyncio.create_task(_flusher())
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            self._bg_tasks[key] = task
+        except Exception:
+            pass
 
     async def migrate_from(self, source_url: str) -> int:
         src = str(source_url or "").strip()

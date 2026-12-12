@@ -24,7 +24,9 @@ from bot_service import (
     fetch_telegram_gift_catalog,
     get_runtime_config,
     mask_token,
+    merge_live_catalog,
     normalize_and_merge_items,
+    normalize_items,
     run_bot_polling_forever,
     send_telegram_message,
 )
@@ -68,7 +70,26 @@ class AppRuntime:
         migrate_src = (os.getenv("MIGRATE_FROM_DATABASE_URL") or "").strip()
         if migrate_src:
             await self.storage.migrate_from(migrate_src)
-        self.http = httpx.AsyncClient(timeout=20.0)
+        self.http = httpx.AsyncClient(
+            timeout=20.0,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
+        )
+        # Preload hot keys into memory cache on startup
+        await asyncio.gather(
+            self.storage.get_json("rules", []),
+            self.storage.get_json("config", {}),
+            self.storage.get_json("seen", {}),
+            self.storage.get_json("alerts", []),
+            self.storage.get_json("live_catalog", []),
+            return_exceptions=True,
+        )
+        # Warm up Telegram Bot API TLS connection so first real alert fires with zero handshake delay
+        cfg_warm = await get_runtime_config(self.storage)
+        if cfg_warm["botToken"] and not self.is_bridge_mode:
+            try:
+                await self.http.get(f"https://api.telegram.org/bot{cfg_warm['botToken']}/getMe", timeout=5.0)
+            except Exception:
+                pass
 
         # Optional initial Star limit from env on fresh database
         def_stars = (os.getenv("DEFAULT_MAX_STARS") or "").strip()
@@ -123,24 +144,26 @@ class AppRuntime:
                 )
                 return
 
+            normalized = normalize_items(items)
+            # Alert delivery runs FIRST before touching live_catalog/lastScan DB persistence
+            await evaluate_and_notify(normalized, self.storage, self.http)
+
             existing = await self.storage.get_json("live_catalog", [])
             if not isinstance(existing, list):
                 existing = []
-            normalized, merged = normalize_and_merge_items(items, existing)
+            merged = merge_live_catalog(normalized, existing)
             now_ts = time.time()
-            await asyncio.gather(
-                self.storage.put_json("live_catalog", merged),
-                self.storage.put_json(
-                    "lastScan",
-                    {
-                        "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                        "ts": now_ts,
-                        "count": len(normalized),
-                        "skippedTon": skipped_ton,
-                    },
-                ),
+            self.storage.put_json_bg("live_catalog", merged, min_interval_sec=8.0)
+            self.storage.put_json_bg(
+                "lastScan",
+                {
+                    "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "ts": now_ts,
+                    "count": len(normalized),
+                    "skippedTon": skipped_ton,
+                },
+                min_interval_sec=8.0,
             )
-            await evaluate_and_notify(normalized, self.storage, self.http)
 
         self.scanner = ResaleScanner(_get_creds, _get_target, _on_items)
         self.tasks.append(asyncio.create_task(self.scanner.run_forever()))
@@ -480,23 +503,23 @@ async def api_ingest_stars(request: Request, x_ingest_key: str = Header(default=
     raw_items = body.get("items") if isinstance(body, dict) else []
     if not isinstance(raw_items, list):
         raw_items = []
+    normalized = normalize_items(raw_items)
+    assert runtime.http is not None
+    matched = await evaluate_and_notify(normalized, runtime.storage, runtime.http)
     existing = await runtime.storage.get_json("live_catalog", [])
     if not isinstance(existing, list):
         existing = []
-    normalized, merged = normalize_and_merge_items(raw_items, existing)
-    await asyncio.gather(
-        runtime.storage.put_json("live_catalog", merged),
-        runtime.storage.put_json(
-            "lastScan",
-            {
-                "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "ts": time.time(),
-                "count": len(normalized),
-            },
-        ),
+    merged = merge_live_catalog(normalized, existing)
+    runtime.storage.put_json_bg("live_catalog", merged, min_interval_sec=8.0)
+    runtime.storage.put_json_bg(
+        "lastScan",
+        {
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "ts": time.time(),
+            "count": len(normalized),
+        },
+        min_interval_sec=8.0,
     )
-    assert runtime.http is not None
-    matched = await evaluate_and_notify(normalized, runtime.storage, runtime.http)
     return JSONResponse({"ok": True, "received": len(normalized), "matched": matched})
 
 

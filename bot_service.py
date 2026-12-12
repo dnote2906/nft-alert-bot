@@ -139,14 +139,14 @@ async def send_telegram_message(
         return {"ok": False, "error": str(exc)[:160]}
 
 
-def normalize_and_merge_items(raw_items: list[dict[str, Any]], existing: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def normalize_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     now_ms = int(time.time() * 1000)
     normalized: list[dict[str, Any]] = []
     for it in raw_items:
         if not isinstance(it, dict) or it.get("tonOnly") or it.get("resale_ton_only"):
             continue
         try:
-            stars = int(it.get("stars") or 0)
+            stars = int(it.get("stars") if it.get("stars") is not None else (it.get("priceStars") or 0))
         except Exception:
             stars = 0
         if stars <= 0:
@@ -164,7 +164,11 @@ def normalize_and_merge_items(raw_items: list[dict[str, Any]], existing: list[di
             "link": str(it.get("link") or "https://t.me"),
             "updatedAt": now_ms,
         })
+    return normalized
 
+
+def merge_live_catalog(normalized: list[dict[str, Any]], existing: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    now_ms = int(time.time() * 1000)
     merged_map: dict[str, dict[str, Any]] = {}
     for old in existing:
         if isinstance(old, dict) and old.get("id") and not old.get("tonOnly"):
@@ -172,8 +176,12 @@ def normalize_and_merge_items(raw_items: list[dict[str, Any]], existing: list[di
                 merged_map[str(old["id"])] = old
     for item in normalized:
         merged_map[item["id"]] = item
+    return sorted(merged_map.values(), key=lambda x: int(x.get("priceStars") or 0))[:200]
 
-    merged = sorted(merged_map.values(), key=lambda x: int(x.get("priceStars") or 0))[:200]
+
+def normalize_and_merge_items(raw_items: list[dict[str, Any]], existing: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    normalized = normalize_items(raw_items)
+    merged = merge_live_catalog(normalized, existing)
     return normalized, merged
 
 
@@ -182,18 +190,22 @@ async def evaluate_and_notify(
     storage: SniperStorage,
     http: httpx.AsyncClient,
 ) -> int:
+    if not items:
+        return 0
     rules = await storage.get_json("rules", [])
     if not isinstance(rules, list):
         rules = []
     active_rules = [r for r in rules if isinstance(r, dict) and r.get("enabled")]
-    if not active_rules or not items:
+    if not active_rules:
         return 0
 
-    cfg = await get_runtime_config(storage)
-    seen = await storage.get_json("seen", {})
+    cfg, seen, alerts = await asyncio.gather(
+        get_runtime_config(storage),
+        storage.get_json("seen", {}),
+        storage.get_json("alerts", []),
+    )
     if not isinstance(seen, dict):
         seen = {}
-    alerts = await storage.get_json("alerts", [])
     if not isinstance(alerts, list):
         alerts = []
 
@@ -254,11 +266,11 @@ async def evaluate_and_notify(
                 )
                 link_val = str(item.get("link") or "")
                 markup = (
-                    {"inline_keyboard": [[{"text": "⚡ Open & Buy in Telegram", "url": link_val}]]}
+                    {"inline_keyboard": [[{"text": f"⚡ Buy Now • {price_stars} ★", "url": link_val}]]}
                     if link_val.startswith("https://")
                     else None
                 )
-                tg_payloads.append({"caption": caption, "imageUrl": item.get("imageUrl") or "", "markup": markup})
+                tg_payloads.append({"caption": caption, "markup": markup})
             break
 
     if new_count > 0:
@@ -266,15 +278,19 @@ async def evaluate_and_notify(
             trimmed = dict(sorted(seen.items(), key=lambda kv: int(kv[1]), reverse=True)[:1000])
         else:
             trimmed = seen
-        await asyncio.gather(
-            storage.put_json("seen", trimmed),
-            storage.put_json("alerts", alerts[:100]),
-        )
+        if hasattr(storage, "put_json_bg"):
+            storage.put_json_bg("seen", trimmed, min_interval_sec=2.0)
+            storage.put_json_bg("alerts", alerts[:100], min_interval_sec=2.0)
+        else:
+            await asyncio.gather(
+                storage.put_json("seen", trimmed),
+                storage.put_json("alerts", alerts[:100]),
+            )
 
     if tg_payloads:
         await asyncio.gather(
             *(
-                send_telegram_message(http, cfg["botToken"], cfg["chatId"], p["caption"], p["imageUrl"], p["markup"])
+                send_telegram_message(http, cfg["botToken"], cfg["chatId"], p["caption"], "", p["markup"])
                 for p in tg_payloads
             ),
             return_exceptions=True,
