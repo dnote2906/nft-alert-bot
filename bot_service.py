@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import datetime
 import html
+import json
 import os
+import random
 import re
 import secrets
+import struct
 import time
+import zlib
 from typing import Any, Callable, Optional
 
 import httpx
@@ -17,6 +21,78 @@ from db import SniperStorage
 from scanner import to_slug
 
 CHANGES_IDS_URL = "https://api.changes.tg/ids"
+
+_PLACEHOLDER_THEMES = (
+    ((8, 48, 42), (16, 152, 132), (253, 224, 71)),   # Emerald / Gold
+    ((24, 20, 68), (109, 40, 217), (196, 181, 253)), # Indigo / Violet
+    ((24, 30, 44), (180, 83, 9), (252, 211, 77)),    # Slate / Amber
+    ((15, 23, 42), (190, 24, 93), (249, 168, 212)),  # Midnight / Rose
+)
+_PLACEHOLDER_PNGS: dict[int, bytes] = {}
+_BG_MEDIA_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _get_placeholder_png(idx: int) -> bytes:
+    theme_idx = idx % len(_PLACEHOLDER_THEMES)
+    cached = _PLACEHOLDER_PNGS.get(theme_idx)
+    if cached is not None:
+        return cached
+
+    c1, c2, accent = _PLACEHOLDER_THEMES[theme_idx]
+    w = h = 192
+    cx = cy = 96
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        fy = y / (h - 1)
+        dy = abs(y - cy)
+        for x in range(w):
+            fx = x / (w - 1)
+            t = 0.55 * fx + 0.45 * fy
+            r = int(c1[0] + (c2[0] - c1[0]) * t)
+            g = int(c1[1] + (c2[1] - c1[1]) * t)
+            b = int(c1[2] + (c2[2] - c1[2]) * t)
+
+            # Subtle border & centered glowing diamond emblem
+            dist_diamond = abs(x - cx) + dy
+            if dist_diamond <= 42:
+                glow = 1.0 - (dist_diamond / 42.0) * 0.45
+                r = min(255, int(r * (1.0 - glow) + accent[0] * glow))
+                g = min(255, int(g * (1.0 - glow) + accent[1] * glow))
+                b = min(255, int(b * (1.0 - glow) + accent[2] * glow))
+            elif 46 <= dist_diamond <= 49:
+                r = min(255, int(r * 0.5 + accent[0] * 0.5))
+                g = min(255, int(g * 0.5 + accent[1] * 0.5))
+                b = min(255, int(b * 0.5 + accent[2] * 0.5))
+            elif x < 4 or x >= w - 4 or y < 4 or y >= h - 4:
+                r = min(255, int(r * 0.7 + accent[0] * 0.3))
+                g = min(255, int(g * 0.7 + accent[1] * 0.3))
+                b = min(255, int(b * 0.7 + accent[2] * 0.3))
+
+            raw.extend((r, g, b))
+
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    _PLACEHOLDER_PNGS[theme_idx] = png
+    return png
+
+
+def warm_placeholder_pngs() -> None:
+    for i in range(len(_PLACEHOLDER_THEMES)):
+        _get_placeholder_png(i)
+
+
+async def drain_bg_media_tasks() -> None:
+    for t in list(_BG_MEDIA_TASKS):
+        t.cancel()
+    if _BG_MEDIA_TASKS:
+        await asyncio.gather(*list(_BG_MEDIA_TASKS), return_exceptions=True)
+    _BG_MEDIA_TASKS.clear()
 
 
 def escape_tg_html(val: Any) -> str:
@@ -57,6 +133,8 @@ async def get_runtime_config(storage: SniperStorage) -> dict[str, Any]:
         "apiHash": str(cfg.get("apiHash") or env_api_hash).strip(),
         "stringSession": str(cfg.get("stringSession") or env_session).strip(),
         "tgUser": str(cfg.get("tgUser") or "").strip(),
+        "placeholderBotId": str(cfg.get("placeholderBotId") or "").strip(),
+        "placeholderFileIds": list(cfg.get("placeholderFileIds") or []) if isinstance(cfg.get("placeholderFileIds"), list) else [],
     }
 
 
@@ -137,6 +215,186 @@ async def send_telegram_message(
         return data
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:160]}
+
+
+async def _swap_real_photo_bg(
+    http: httpx.AsyncClient,
+    bot_token: str,
+    chat_id: str,
+    message_id: int,
+    real_image_url: str,
+    caption: str,
+    reply_markup: Optional[dict[str, Any]],
+) -> None:
+    """Downloads real NFT image in background and silently replaces placeholder photo."""
+    if not real_image_url.startswith("https://"):
+        return
+    img_bytes: Optional[bytes] = None
+    content_type = "image/jpeg"
+    for delay in (0.0, 1.2, 2.5):
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+        try:
+            res = await http.get(
+                real_image_url,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*,*/*;q=0.8"},
+                timeout=8.0,
+            )
+            ctype = (res.headers.get("content-type") or "").lower()
+            if res.is_success and len(res.content) > 256 and ("image" in ctype or not ctype):
+                img_bytes = res.content
+                if ctype.startswith("image/"):
+                    content_type = ctype.split(";")[0].strip()
+                break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    try:
+        if img_bytes:
+            media_obj = {
+                "type": "photo",
+                "media": "attach://nft_img",
+                "caption": caption,
+                "parse_mode": "HTML",
+            }
+            data_fields: dict[str, str] = {
+                "chat_id": str(chat_id),
+                "message_id": str(message_id),
+                "media": json.dumps(media_obj),
+            }
+            if reply_markup:
+                data_fields["reply_markup"] = json.dumps(reply_markup)
+            resp = await http.post(
+                f"https://api.telegram.org/bot{bot_token}/editMessageMedia",
+                data=data_fields,
+                files={"nft_img": ("gift.jpg", img_bytes, content_type)},
+                timeout=12.0,
+            )
+            if resp.is_success and resp.json().get("ok"):
+                return
+
+        # Fallback: let Telegram fetch the URL directly if our CDN fetch/upload failed
+        fb_payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "media": {
+                "type": "photo",
+                "media": real_image_url,
+                "caption": caption,
+                "parse_mode": "HTML",
+            },
+        }
+        if reply_markup:
+            fb_payload["reply_markup"] = reply_markup
+        await http.post(f"https://api.telegram.org/bot{bot_token}/editMessageMedia", json=fb_payload, timeout=12.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
+async def send_instant_alert_photo(
+    http: httpx.AsyncClient,
+    storage: SniperStorage,
+    bot_token: str,
+    chat_id: str,
+    caption: str,
+    real_image_url: str,
+    reply_markup: Optional[dict[str, Any]],
+    cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Sends alert instantly with cached Telegram file_id (0ms image fetch), then swaps real NFT image in background."""
+    if not bot_token or not chat_id:
+        return {"ok": False, "error": "Bot not configured"}
+
+    bot_id = bot_token.split(":", 1)[0]
+    cached_ids: list[str] = (
+        list(cfg.get("placeholderFileIds") or [])
+        if cfg.get("placeholderBotId") == bot_id
+        else []
+    )
+    slot = random.randrange(len(_PLACEHOLDER_THEMES))
+    use_file_id = cached_ids[slot] if slot < len(cached_ids) and cached_ids[slot] else ""
+
+    data: dict[str, Any] = {}
+    used_cached_id = False
+    try:
+        if use_file_id:
+            used_cached_id = True
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "photo": use_file_id,
+                "caption": caption,
+                "parse_mode": "HTML",
+            }
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            res = await http.post(f"https://api.telegram.org/bot{bot_token}/sendPhoto", json=payload, timeout=12.0)
+            data = res.json()
+        else:
+            data_fields: dict[str, str] = {
+                "chat_id": str(chat_id),
+                "caption": caption,
+                "parse_mode": "HTML",
+            }
+            if reply_markup:
+                data_fields["reply_markup"] = json.dumps(reply_markup)
+            png_bytes = _get_placeholder_png(slot)
+            res = await http.post(
+                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                data=data_fields,
+                files={"photo": ("preview.png", png_bytes, "image/png")},
+                timeout=12.0,
+            )
+            data = res.json()
+            if data.get("ok"):
+                photos = (data.get("result") or {}).get("photo") or []
+                if isinstance(photos, list) and photos:
+                    new_fid = str(photos[-1].get("file_id") or "")
+                    if new_fid:
+                        raw_cfg = await storage.get_json("config", {})
+                        if not isinstance(raw_cfg, dict):
+                            raw_cfg = {}
+                        cur_list = (
+                            list(raw_cfg.get("placeholderFileIds") or [])
+                            if raw_cfg.get("placeholderBotId") == bot_id
+                            and isinstance(raw_cfg.get("placeholderFileIds"), list)
+                            else []
+                        )
+                        if new_fid not in cur_list and len(cur_list) < len(_PLACEHOLDER_THEMES):
+                            cur_list.append(new_fid)
+                        raw_cfg["placeholderBotId"] = bot_id
+                        raw_cfg["placeholderFileIds"] = cur_list
+                        if hasattr(storage, "put_json_bg"):
+                            storage.put_json_bg("config", raw_cfg, min_interval_sec=5.0)
+                        else:
+                            await storage.put_json("config", raw_cfg)
+    except Exception as exc:
+        data = {"ok": False, "error": str(exc)[:160]}
+
+    if not data.get("ok"):
+        if used_cached_id and use_file_id:
+            raw_cfg = await storage.get_json("config", {})
+            if isinstance(raw_cfg, dict) and raw_cfg.get("placeholderBotId") == bot_id:
+                cur_list = [fid for fid in (raw_cfg.get("placeholderFileIds") or []) if fid != use_file_id]
+                raw_cfg["placeholderFileIds"] = cur_list
+                if hasattr(storage, "put_json_bg"):
+                    storage.put_json_bg("config", raw_cfg, min_interval_sec=5.0)
+        return await send_telegram_message(http, bot_token, chat_id, caption, "", reply_markup)
+
+    msg_id = (data.get("result") or {}).get("message_id")
+    if msg_id and real_image_url.startswith("https://"):
+        try:
+            task = asyncio.create_task(
+                _swap_real_photo_bg(http, bot_token, chat_id, int(msg_id), real_image_url, caption, reply_markup)
+            )
+            _BG_MEDIA_TASKS.add(task)
+            task.add_done_callback(_BG_MEDIA_TASKS.discard)
+        except Exception:
+            pass
+    return data
 
 
 def normalize_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -270,7 +528,11 @@ async def evaluate_and_notify(
                     if link_val.startswith("https://")
                     else None
                 )
-                tg_payloads.append({"caption": caption, "markup": markup})
+                tg_payloads.append({
+                    "caption": caption,
+                    "imageUrl": str(item.get("imageUrl") or ""),
+                    "markup": markup,
+                })
             break
 
     if new_count > 0:
@@ -290,7 +552,16 @@ async def evaluate_and_notify(
     if tg_payloads:
         await asyncio.gather(
             *(
-                send_telegram_message(http, cfg["botToken"], cfg["chatId"], p["caption"], "", p["markup"])
+                send_instant_alert_photo(
+                    http,
+                    storage,
+                    cfg["botToken"],
+                    cfg["chatId"],
+                    p["caption"],
+                    p["imageUrl"],
+                    p["markup"],
+                    cfg,
+                )
                 for p in tg_payloads
             ),
             return_exceptions=True,

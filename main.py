@@ -20,6 +20,7 @@ from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
 
 from bot_service import (
+    drain_bg_media_tasks,
     evaluate_and_notify,
     fetch_telegram_gift_catalog,
     get_runtime_config,
@@ -29,6 +30,7 @@ from bot_service import (
     normalize_items,
     run_bot_polling_forever,
     send_telegram_message,
+    warm_placeholder_pngs,
 )
 from db import SniperStorage
 from portal_html import PORTAL_HTML
@@ -70,6 +72,7 @@ class AppRuntime:
         migrate_src = (os.getenv("MIGRATE_FROM_DATABASE_URL") or "").strip()
         if migrate_src:
             await self.storage.migrate_from(migrate_src)
+        warm_placeholder_pngs()
         self.http = httpx.AsyncClient(
             timeout=20.0,
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
@@ -197,6 +200,7 @@ class AppRuntime:
                 except Exception:
                     pass
         PENDING_LOGINS.clear()
+        await drain_bg_media_tasks()
         if self.http is not None:
             await self.http.aclose()
         await self.storage.close()
