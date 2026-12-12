@@ -120,7 +120,7 @@ class ResaleScanner:
         warm_idx = 0
         cold_idx = 0
         pick_step = 0
-        req_interval = 0.36
+        req_interval = 1.55
         clean_calls = 0
         backoff = 4.0
 
@@ -214,8 +214,8 @@ class ResaleScanner:
                         if r.get("slug") == "all" and int(r.get("maxPrice") or 0) > 0
                     ]
                     max_all = max(all_prices) if all_prices else 500
-                    ultra_cap = max(int(max_all * 1.5), 600)
-                    warm_cap = max(max_all * 3, 1500)
+                    ultra_cap = max(int(max_all * 1.22), max_all + 80)
+                    warm_cap = max(int(max_all * 2.2), 1000)
 
                     pool_src = other_cols if other_cols else collections
                     ultra_cols = [c for c in pool_src if self._col_floors.get(c.get("slug", ""), 0) <= ultra_cap]
@@ -223,7 +223,7 @@ class ResaleScanner:
                     cold_cols = [c for c in pool_src if self._col_floors.get(c.get("slug", ""), 0) > warm_cap]
 
                     if watched_cols:
-                        pattern = ("W", "A", "A", "W", "A", "B", "W", "A", "A", "W", "A", "C")
+                        pattern = ("W", "A", "W", "A", "A", "W", "A", "B", "W", "A", "W", "A", "C")
                     else:
                         pattern = ("A", "A", "A", "A", "A", "B", "A", "A", "A", "A", "A", "C")
 
@@ -318,8 +318,8 @@ class ResaleScanner:
                                 self._col_floors[c_slug] = 999999
                             self.last_scan_at = time.time()
                             clean_calls += 1
-                            if clean_calls >= 60:
-                                req_interval = max(0.22, round(req_interval - 0.02, 3))
+                            if clean_calls >= 100:
+                                req_interval = max(1.1, round(req_interval - 0.05, 2))
                                 clean_calls = 0
                             if local_items:
                                 self.last_item_count = len(local_items)
@@ -331,7 +331,10 @@ class ResaleScanner:
                             if now_m + wait_s > flood_until:
                                 flood_until = now_m + wait_s
                             if now_m - last_flood_bump >= 2.0:
-                                req_interval = min(1.2, round(req_interval + 0.08, 3))
+                                if wait_s >= 15:
+                                    req_interval = min(2.8, round(max(req_interval + 0.45, req_interval * 1.35), 2))
+                                else:
+                                    req_interval = min(2.8, round(req_interval + 0.15, 2))
                                 last_flood_bump = now_m
                             clean_calls = 0
                             self.last_error = f"Telegram FloodWait {wait_s}s (pace={req_interval}s)"
