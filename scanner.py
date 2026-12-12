@@ -116,16 +116,18 @@ class ResaleScanner:
     async def run_forever(self) -> None:
         self.running = True
         watch_idx = 0
-        hot_idx = 0
+        ultra_idx = 0
+        warm_idx = 0
         cold_idx = 0
-        cycle_num = 0
-        concurrency = 5
-        batch_delay = 0.25
-        clean_batches = 0
+        pick_step = 0
+        req_interval = 0.36
+        clean_calls = 0
         backoff = 4.0
 
         while not self._stop_event.is_set():
             client: Optional[TelegramClient] = None
+            pending_tasks: set[asyncio.Task[Any]] = set()
+            dispatch_task: Optional[asyncio.Task[Any]] = None
             try:
                 creds = await self._get_credentials()
                 api_id = creds.get("api_id")
@@ -142,6 +144,7 @@ class ResaleScanner:
                     "connection_retries": 20,
                     "retry_delay": 2,
                     "auto_reconnect": True,
+                    "flood_sleep_threshold": 0,
                 }
                 if ConnectionTcpAbridged is not None:
                     client_kwargs["connection"] = ConnectionTcpAbridged
@@ -171,7 +174,184 @@ class ResaleScanner:
                 self.last_error = ""
                 backoff = 4.0
 
+                dispatch_queue: asyncio.Queue[tuple[list[dict[str, Any]], int]] = asyncio.Queue()
+                flood_until = 0.0
+                last_flood_bump = 0.0
+                fatal_auth_err: Optional[Exception] = None
+                in_flight_sem = asyncio.Semaphore(4)
+
+                async def _dispatch_loop() -> None:
+                    while not self._stop_event.is_set():
+                        items_batch, ton_skipped = await dispatch_queue.get()
+                        try:
+                            await self._on_items(items_batch, ton_skipped)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            self.last_error = str(exc)[:180]
+                        finally:
+                            dispatch_queue.task_done()
+
+                dispatch_task = asyncio.create_task(_dispatch_loop())
+
+                def _pick_next_col(collections: list[dict[str, Any]], rules: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+                    nonlocal watch_idx, ultra_idx, warm_idx, cold_idx, pick_step
+                    if not collections:
+                        return None
+                    has_all_rule = any(r.get("slug") == "all" for r in rules)
+                    watched_slugs = {r.get("slug") for r in rules if r.get("slug") and r.get("slug") != "all"}
+                    watched_cols = [c for c in collections if c.get("slug") in watched_slugs]
+                    other_cols = [c for c in collections if c.get("slug") not in watched_slugs]
+
+                    if watched_cols and not has_all_rule:
+                        col = watched_cols[watch_idx % len(watched_cols)]
+                        watch_idx = (watch_idx + 1) % len(watched_cols)
+                        return col
+
+                    all_prices = [
+                        int(r.get("maxPrice") or 0)
+                        for r in rules
+                        if r.get("slug") == "all" and int(r.get("maxPrice") or 0) > 0
+                    ]
+                    max_all = max(all_prices) if all_prices else 500
+                    ultra_cap = max(int(max_all * 1.5), 600)
+                    warm_cap = max(max_all * 3, 1500)
+
+                    pool_src = other_cols if other_cols else collections
+                    ultra_cols = [c for c in pool_src if self._col_floors.get(c.get("slug", ""), 0) <= ultra_cap]
+                    warm_cols = [c for c in pool_src if ultra_cap < self._col_floors.get(c.get("slug", ""), 0) <= warm_cap]
+                    cold_cols = [c for c in pool_src if self._col_floors.get(c.get("slug", ""), 0) > warm_cap]
+
+                    if watched_cols:
+                        pattern = ("W", "A", "A", "W", "A", "B", "W", "A", "A", "W", "A", "C")
+                    else:
+                        pattern = ("A", "A", "A", "A", "A", "B", "A", "A", "A", "A", "A", "C")
+
+                    tier = pattern[pick_step % len(pattern)]
+                    pick_step = (pick_step + 1) % len(pattern)
+
+                    def _take_from(bucket_name: str) -> Optional[dict[str, Any]]:
+                        nonlocal watch_idx, ultra_idx, warm_idx, cold_idx
+                        if bucket_name == "W" and watched_cols:
+                            c = watched_cols[watch_idx % len(watched_cols)]
+                            watch_idx = (watch_idx + 1) % len(watched_cols)
+                            return c
+                        if bucket_name == "A" and ultra_cols:
+                            c = ultra_cols[ultra_idx % len(ultra_cols)]
+                            ultra_idx = (ultra_idx + 1) % len(ultra_cols)
+                            return c
+                        if bucket_name == "B" and warm_cols:
+                            c = warm_cols[warm_idx % len(warm_cols)]
+                            warm_idx = (warm_idx + 1) % len(warm_cols)
+                            return c
+                        if bucket_name == "C" and cold_cols:
+                            c = cold_cols[cold_idx % len(cold_cols)]
+                            cold_idx = (cold_idx + 1) % len(cold_cols)
+                            return c
+                        return None
+
+                    chosen = _take_from(tier)
+                    if chosen is not None:
+                        return chosen
+                    for fb in ("A", "W", "B", "C"):
+                        chosen = _take_from(fb)
+                        if chosen is not None:
+                            return chosen
+                    return collections[0]
+
+                async def _scan_one(col: dict[str, Any]) -> None:
+                    nonlocal flood_until, last_flood_bump, req_interval, clean_calls, fatal_auth_err
+                    gid = int(col["giftId"])
+                    c_slug = col["slug"]
+                    local_items: list[dict[str, Any]] = []
+                    local_ton = 0
+                    min_stars: Optional[int] = None
+                    saw_gifts = False
+                    async with in_flight_sem:
+                        if self._stop_event.is_set() or fatal_auth_err is not None:
+                            return
+                        try:
+                            req_kwargs: dict[str, Any] = {
+                                "gift_id": gid,
+                                "offset": "",
+                                "limit": 5,
+                                "sort_by_price": True,
+                            }
+                            if "stars_only" in REQ_PARAMS:
+                                req_kwargs["stars_only"] = True
+                            res = await asyncio.wait_for(
+                                client(functions.payments.GetResaleStarGiftsRequest(**req_kwargs)),
+                                timeout=5.0,
+                            )
+                            gifts = getattr(res, "gifts", []) or []
+                            saw_gifts = bool(gifts)
+                            for g in gifts:
+                                if is_ton_only_gift(g):
+                                    local_ton += 1
+                                    continue
+                                stars = extract_stars(g)
+                                if stars is None or stars <= 0:
+                                    continue
+                                if min_stars is None or stars < min_stars:
+                                    min_stars = stars
+                                slug_full = getattr(g, "slug", "") or ""
+                                title = getattr(g, "title", None) or col["name"]
+                                num = str(getattr(g, "num", "") or "")
+                                model, backdrop = extract_attrs(g)
+                                img_url = f"https://nft.fragment.com/gift/{slug_full.lower()}.medium.jpg" if slug_full else ""
+                                link = f"https://t.me/nft/{slug_full}" if slug_full else "https://t.me"
+                                local_items.append({
+                                    "id": slug_full or f"{c_slug}-{num}",
+                                    "slug": to_slug(title) or c_slug,
+                                    "name": title,
+                                    "number": num,
+                                    "stars": stars,
+                                    "tonOnly": False,
+                                    "model": model,
+                                    "backdrop": backdrop,
+                                    "imageUrl": img_url,
+                                    "link": link,
+                                })
+                            if min_stars is not None:
+                                self._col_floors[c_slug] = min_stars
+                            elif saw_gifts:
+                                self._col_floors[c_slug] = 999999
+                            self.last_scan_at = time.time()
+                            clean_calls += 1
+                            if clean_calls >= 60:
+                                req_interval = max(0.22, round(req_interval - 0.02, 3))
+                                clean_calls = 0
+                            if local_items:
+                                self.last_item_count = len(local_items)
+                                self.last_error = ""
+                                dispatch_queue.put_nowait((local_items, local_ton))
+                        except FloodWaitError as fw:
+                            wait_s = max(1, int(getattr(fw, "seconds", 3))) + 1
+                            now_m = time.monotonic()
+                            if now_m + wait_s > flood_until:
+                                flood_until = now_m + wait_s
+                            if now_m - last_flood_bump >= 2.0:
+                                req_interval = min(1.2, round(req_interval + 0.08, 3))
+                                last_flood_bump = now_m
+                            clean_calls = 0
+                            self.last_error = f"Telegram FloodWait {wait_s}s (pace={req_interval}s)"
+                        except (AuthKeyUnregisteredError, SessionRevokedError) as auth_err:
+                            fatal_auth_err = auth_err
+                        except Exception as exc:
+                            if not self.last_error:
+                                self.last_error = str(exc)[:180]
+
                 while not self._stop_event.is_set():
+                    if fatal_auth_err is not None:
+                        self.connected = False
+                        self.last_error = f"Session revoked/unregistered: {fatal_auth_err}"
+                        raise fatal_auth_err
+
+                    now_m = time.monotonic()
+                    if now_m < flood_until:
+                        await asyncio.sleep(min(flood_until - now_m, 1.0))
+                        continue
+
                     cur_creds = await self._get_credentials()
                     if str(cur_creds.get("string_session") or "").strip() != session_str:
                         break
@@ -181,191 +361,17 @@ class ResaleScanner:
                     rules = [r for r in (target.get("rules") or []) if r and r.get("enabled")]
 
                     if not collections:
-                        await asyncio.sleep(5.0)
+                        await asyncio.sleep(3.0)
                         continue
 
-                    has_all_rule = any(r.get("slug") == "all" for r in rules)
-                    watched_slugs = {r.get("slug") for r in rules if r.get("slug") and r.get("slug") != "all"}
-                    watched_cols = [c for c in collections if c.get("slug") in watched_slugs]
-                    other_cols = [c for c in collections if c.get("slug") not in watched_slugs]
+                    col = _pick_next_col(collections, rules)
+                    if col is not None:
+                        task = asyncio.create_task(_scan_one(col))
+                        pending_tasks.add(task)
+                        task.add_done_callback(pending_tasks.discard)
 
-                    micro_size = max(2, min(6, concurrency))
-                    batch: list[dict[str, Any]] = []
-                    seen_batch_slugs: set[str] = set()
-
-                    def _add_col(c: dict[str, Any]) -> None:
-                        s = str(c.get("slug") or c.get("giftId") or "")
-                        if s and s not in seen_batch_slugs:
-                            seen_batch_slugs.add(s)
-                            batch.append(c)
-
-                    if watched_cols and not has_all_rule:
-                        take = min(micro_size, len(watched_cols))
-                        for i in range(take):
-                            _add_col(watched_cols[(watch_idx + i) % len(watched_cols)])
-                        watch_idx = (watch_idx + take) % len(watched_cols)
-                    else:
-                        all_prices = [
-                            int(r.get("maxPrice") or 0)
-                            for r in rules
-                            if r.get("slug") == "all" and int(r.get("maxPrice") or 0) > 0
-                        ]
-                        max_all_price = max(all_prices) if all_prices else 500
-                        hot_threshold = max(max_all_price * 3, 1500)
-
-                        pool_src = other_cols if other_cols else collections
-                        hot_cols = [c for c in pool_src if self._col_floors.get(c.get("slug", ""), 0) <= hot_threshold]
-                        cold_cols = [c for c in pool_src if self._col_floors.get(c.get("slug", ""), 0) > hot_threshold]
-
-                        if watched_cols and (cycle_num % 2 == 0):
-                            take_w = min(micro_size, len(watched_cols))
-                            for i in range(take_w):
-                                _add_col(watched_cols[(watch_idx + i) % len(watched_cols)])
-                            watch_idx = (watch_idx + take_w) % len(watched_cols)
-                            rem = micro_size - len(batch)
-                            fill_pool = hot_cols if hot_cols else cold_cols
-                            if rem > 0 and fill_pool:
-                                take_f = min(rem, len(fill_pool))
-                                base_idx = cold_idx if fill_pool is cold_cols else hot_idx
-                                for i in range(take_f):
-                                    _add_col(fill_pool[(base_idx + i) % len(fill_pool)])
-                                if fill_pool is hot_cols:
-                                    hot_idx = (hot_idx + take_f) % len(hot_cols)
-                                else:
-                                    cold_idx = (cold_idx + take_f) % len(cold_cols)
-                        else:
-                            if cold_cols:
-                                _add_col(cold_cols[cold_idx % len(cold_cols)])
-                                cold_idx = (cold_idx + 1) % len(cold_cols)
-                            rem = micro_size - len(batch)
-                            fill_pool = hot_cols if hot_cols else cold_cols
-                            if rem > 0 and fill_pool:
-                                take_f = min(rem, len(fill_pool))
-                                base_idx = cold_idx if fill_pool is cold_cols else hot_idx
-                                for i in range(take_f):
-                                    _add_col(fill_pool[(base_idx + i) % len(fill_pool)])
-                                if fill_pool is hot_cols:
-                                    hot_idx = (hot_idx + take_f) % len(hot_cols)
-                                else:
-                                    cold_idx = (cold_idx + take_f) % len(cold_cols)
-                        cycle_num += 1
-
-                    sem = asyncio.Semaphore(concurrency)
-
-                    async def _scan_one(col: dict[str, Any]) -> tuple[list[dict[str, Any]], int, int, Optional[Exception]]:
-                        if self._stop_event.is_set():
-                            return [], 0, 0, None
-                        gid = int(col["giftId"])
-                        c_slug = col["slug"]
-                        local_items: list[dict[str, Any]] = []
-                        local_ton = 0
-                        min_stars: Optional[int] = None
-                        saw_gifts = False
-                        async with sem:
-                            if self._stop_event.is_set():
-                                return [], 0, 0, None
-                            try:
-                                req_kwargs: dict[str, Any] = {
-                                    "gift_id": gid,
-                                    "offset": "",
-                                    "limit": 10,
-                                    "sort_by_price": True,
-                                }
-                                if "stars_only" in REQ_PARAMS:
-                                    req_kwargs["stars_only"] = True
-                                res = await asyncio.wait_for(
-                                    client(functions.payments.GetResaleStarGiftsRequest(**req_kwargs)),
-                                    timeout=8.0,
-                                )
-                                gifts = getattr(res, "gifts", []) or []
-                                saw_gifts = bool(gifts)
-                                for g in gifts:
-                                    if is_ton_only_gift(g):
-                                        local_ton += 1
-                                        continue
-                                    stars = extract_stars(g)
-                                    if stars is None or stars <= 0:
-                                        continue
-                                    if min_stars is None or stars < min_stars:
-                                        min_stars = stars
-                                    slug_full = getattr(g, "slug", "") or ""
-                                    title = getattr(g, "title", None) or col["name"]
-                                    num = str(getattr(g, "num", "") or "")
-                                    model, backdrop = extract_attrs(g)
-                                    img_url = f"https://nft.fragment.com/gift/{slug_full.lower()}.medium.jpg" if slug_full else ""
-                                    link = f"https://t.me/nft/{slug_full}" if slug_full else "https://t.me"
-                                    local_items.append({
-                                        "id": slug_full or f"{c_slug}-{num}",
-                                        "slug": to_slug(title) or c_slug,
-                                        "name": title,
-                                        "number": num,
-                                        "stars": stars,
-                                        "tonOnly": False,
-                                        "model": model,
-                                        "backdrop": backdrop,
-                                        "imageUrl": img_url,
-                                        "link": link,
-                                    })
-                                if min_stars is not None:
-                                    self._col_floors[c_slug] = min_stars
-                                elif saw_gifts:
-                                    self._col_floors[c_slug] = 999999
-                                return local_items, local_ton, 0, None
-                            except FloodWaitError as fw:
-                                wait_s = max(1, int(getattr(fw, "seconds", 5))) + 1
-                                return local_items, local_ton, wait_s, None
-                            except (AuthKeyUnregisteredError, SessionRevokedError) as auth_err:
-                                return local_items, local_ton, 0, auth_err
-                            except Exception as exc:
-                                return local_items, local_ton, 0, exc
-
-                    results = await asyncio.gather(*(_scan_one(col) for col in batch))
-
-                    scanned_items: list[dict[str, Any]] = []
-                    skipped_ton = 0
-                    max_flood_wait = 0
-                    auth_fatal: Optional[Exception] = None
-                    other_err: Optional[Exception] = None
-
-                    for loc_items, loc_ton, fw_wait, err in results:
-                        if loc_items:
-                            scanned_items.extend(loc_items)
-                        skipped_ton += loc_ton
-                        if fw_wait > max_flood_wait:
-                            max_flood_wait = fw_wait
-                        if isinstance(err, (AuthKeyUnregisteredError, SessionRevokedError)):
-                            auth_fatal = err
-                        elif err is not None:
-                            other_err = err
-
-                    self.last_scan_at = time.time()
-                    if scanned_items:
-                        self.last_item_count = len(scanned_items)
-                        if max_flood_wait == 0 and auth_fatal is None:
-                            self.last_error = ""
-                        await self._on_items(scanned_items, skipped_ton)
-
-                    if auth_fatal is not None:
-                        self.connected = False
-                        self.last_error = f"Session revoked/unregistered: {auth_fatal}"
-                        raise auth_fatal
-
-                    if max_flood_wait > 0:
-                        concurrency = max(2, concurrency - 1)
-                        batch_delay = min(1.5, round(batch_delay + 0.35, 2))
-                        clean_batches = 0
-                        self.last_error = f"Telegram FloodWait {max_flood_wait}s (concurrency={concurrency})"
-                        await asyncio.sleep(max_flood_wait)
-                    else:
-                        if other_err is not None and not scanned_items:
-                            self.last_error = str(other_err)[:180]
-                        clean_batches += 1
-                        if clean_batches >= 15:
-                            concurrency = min(5, concurrency + 1)
-                            batch_delay = max(0.25, round(batch_delay - 0.15, 2))
-                            clean_batches = 0
-                        pause = max(batch_delay, 1.0) if not rules else batch_delay
-                        await asyncio.sleep(pause)
+                    pause = max(req_interval, 1.0) if not rules else req_interval
+                    await asyncio.sleep(pause)
 
             except (AuthKeyUnregisteredError, SessionRevokedError):
                 await asyncio.sleep(30.0)
@@ -377,6 +383,14 @@ class ResaleScanner:
                 await asyncio.sleep(backoff)
                 backoff = min(60.0, backoff * 1.5)
             finally:
+                for t in list(pending_tasks):
+                    t.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*list(pending_tasks), return_exceptions=True)
+                pending_tasks.clear()
+                if dispatch_task is not None:
+                    dispatch_task.cancel()
+                    await asyncio.gather(dispatch_task, return_exceptions=True)
                 if client is not None:
                     try:
                         await client.disconnect()
